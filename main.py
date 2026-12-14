@@ -1,21 +1,74 @@
 import json
+import queue
 import re
+import os
+import threading
 import customtkinter as ctk
 from tkinter import filedialog, messagebox
+from PIL import Image
+
 from database import (
     register_user,
     authenticate_user,
     save_preferences,
     get_user_by_id,
     get_recipes,
+    search_recipes,
     add_custom_recipe,
     delete_private_recipe,
+    delete_recipe,
     toggle_favorite,
+    toggle_like,
     import_recipes_from_json,
     add_or_update_review,
     get_recipe_reviews,
-    get_recipe_rating_stats
+    get_recipe_rating_stats,
+    save_ai_chat_message,
+    get_ai_chat_history,
+    clear_ai_chat_history,
+    get_setting,
+    set_setting,
+    save_device_session,
+    get_user_by_device_session,
+    clear_device_session,
+    list_pantry_items,
+    get_community_facets,
+    seed_jamila_catalog,
 )
+from security import get_device_id, get_device_name
+from planner import (
+    calculate_tdee_targets,
+    compute_pantry_match,
+    estimate_recipe_macros,
+    score_recipe_for_profile,
+)
+from ui_components import (
+    ChatRecipeWorkspace,
+    MealPlannerView,
+    PantryAndShoppingView,
+    ProfileModal,
+    RecipeEditorModal,
+    ScheduleRecipeModal,
+    open_recipe_detail_modal,
+)
+from ai_service import (
+    ask_chef_ai,
+    adapt_recipe_for_appliance,
+    adapt_recipe_with_gemini,
+    is_thermal_step,
+    save_api_credentials,
+    get_configured_api_key
+)
+
+
+def paginate_items(items: list, page: int, page_size: int = 25) -> tuple[list, int, int, int]:
+    """Slice a list for 1-based pagination -> (page_items, current_page, total_pages, total_count)."""
+    total = len(items)
+    size = max(1, int(page_size))
+    total_pages = max(1, (total + size - 1) // size)
+    current = max(1, min(int(page), total_pages))
+    start = (current - 1) * size
+    return items[start : start + size], current, total_pages, total
 ctk.set_appearance_mode("Dark")
 ctk.set_default_color_theme("blue")
 
@@ -106,6 +159,17 @@ class AuthFrame(ctk.CTkFrame):
         self.password_entry.pack(padx=30, pady=(0, 12), fill="x")
         self.password_entry.bind("<Return>", lambda event: self.handle_submit())
 
+        self.remember_var = ctk.BooleanVar(value=True)
+        self.remember_checkbox = ctk.CTkCheckBox(
+            self.card,
+            text="Ține-mă minte pe acest laptop",
+            variable=self.remember_var,
+            font=ctk.CTkFont(size=12),
+            checkbox_width=20,
+            checkbox_height=20
+        )
+        self.remember_checkbox.pack(padx=30, pady=(0, 10), anchor="w")
+
         self.status_label = ctk.CTkLabel(
             self.card,
             text="",
@@ -113,7 +177,7 @@ class AuthFrame(ctk.CTkFrame):
             wraplength=340,
             justify="center"
         )
-        self.status_label.pack(padx=30, pady=(0, 14))
+        self.status_label.pack(padx=30, pady=(0, 12))
 
         self.submit_btn = ctk.CTkButton(
             self.card,
@@ -122,7 +186,7 @@ class AuthFrame(ctk.CTkFrame):
             font=ctk.CTkFont(size=14, weight="bold"),
             command=self.handle_submit
         )
-        self.submit_btn.pack(padx=30, pady=(0, 32), fill="x")
+        self.submit_btn.pack(padx=30, pady=(0, 28), fill="x")
 
     def on_mode_change(self, mode):
         self.status_label.configure(text="")
@@ -155,6 +219,11 @@ class AuthFrame(ctk.CTkFrame):
                 text="Autentificare reușită!",
                 text_color="#2ecc71"
             )
+            if self.remember_var.get():
+                save_device_session(get_device_id(), user["id"], get_device_name())
+            else:
+                clear_device_session(get_device_id())
+
             if user["onboarding_completed"] == 0:
                 self.master.show_questionnaire(user)
             else:
@@ -171,6 +240,11 @@ class AuthFrame(ctk.CTkFrame):
                 text="Cont creat cu succes!",
                 text_color="#2ecc71"
             )
+            if self.remember_var.get():
+                save_device_session(get_device_id(), result["id"], get_device_name())
+            else:
+                clear_device_session(get_device_id())
+
             self.master.show_questionnaire(result)
 
 class QuestionnaireFrame(ctk.CTkFrame):
@@ -314,12 +388,12 @@ class QuestionnaireFrame(ctk.CTkFrame):
 
         self.gender_selector = ctk.CTkSegmentedButton(
             self.content_scroll,
-            values=["Masculin", "Feminin", "Croissant 🥐"],
+            values=["Masculin", "Feminin", "Croissant"],
             height=36,
             font=ctk.CTkFont(size=13, weight="bold")
         )
         current_gender = self.profile_data.get("gender", "Masculin")
-        if current_gender not in ["Masculin", "Feminin", "Croissant 🥐"]:
+        if current_gender not in ["Masculin", "Feminin", "Croissant"]:
             current_gender = "Masculin"
         self.gender_selector.set(current_gender)
         self.gender_selector.pack(fill="x", padx=10, pady=(0, 16))
@@ -622,12 +696,64 @@ class QuestionnaireFrame(ctk.CTkFrame):
             self.master.show_dashboard(self.user)
 
 class CookingModeModal(ctk.CTkToplevel):
-    def __init__(self, master, recipe):
+    def __init__(self, master, recipe, ai_mode=False):
         super().__init__(master)
         self.recipe = recipe
+        self.ai_mode = ai_mode
+
+        # Extragem aparatele și modelele exacte completate de utilizator în chestionar
+        self.user_appliances = []
+        self.user_appliance_models = {}
+        self.current_adaptation = None
+        self._adapt_request_id = 0
+        self._adapt_queue: queue.Queue = queue.Queue()
+        self._closed = False
+        master_user = getattr(master, "user", None)
+        if master_user:
+            try:
+                prefs = json.loads(master_user.get("preferences_json", "{}"))
+                raw_apps = prefs.get("appliances", [])
+                for item in raw_apps:
+                    if isinstance(item, dict) and "name" in item:
+                        self.user_appliances.append(item["name"])
+                        if item.get("model"):
+                            self.user_appliance_models[item["name"]] = str(item["model"]).strip()
+                    elif isinstance(item, str):
+                        self.user_appliances.append(item)
+            except Exception:
+                pass
+
+        all_supported = [
+            "Airfryer",
+            "Cuptor clasic",
+            "Plită (Gaz / Inducție)",
+            "Cuptor cu microunde",
+            "Multicooker / Instant Pot",
+            "Grill electric / Sandwich Maker"
+        ]
+
+        # Ordonăm lista: aparatele din chestionarul utilizatorului primele
+        owned_supported = [a for a in all_supported if a in self.user_appliances]
+        other_supported = [a for a in all_supported if a not in self.user_appliances]
+        self.appliances_list = owned_supported + other_supported if owned_supported else all_supported
+
+        orig_app = recipe.get("appliance") or "Plită (Gaz / Inducție)"
+        matched_app = orig_app
+        for a in all_supported:
+            if a.lower() in orig_app.lower() or orig_app.lower() in a.lower():
+                matched_app = a
+                break
+
+        # Dacă suntem în modul AI și utilizatorul NU are aparatul original al rețetei,
+        # dar deține alte aparate din chestionar, selectăm automat aparatul utilizatorului!
+        if self.ai_mode and owned_supported and matched_app not in owned_supported:
+            self.selected_appliance = owned_supported[0]
+        else:
+            self.selected_appliance = matched_app
+
         self.title(f"Mod Gătit: {recipe['title']}")
-        self.geometry("620x540")
-        self.minsize(560, 480)
+        self.geometry("680x640")
+        self.minsize(600, 520)
         self.transient(master.winfo_toplevel())
         self.grab_set()
 
@@ -643,15 +769,35 @@ class CookingModeModal(ctk.CTkToplevel):
 
         # Header + Progres
         self.header_frame = ctk.CTkFrame(self, fg_color="transparent")
-        self.header_frame.pack(fill="x", padx=24, pady=(20, 8))
+        self.header_frame.pack(fill="x", padx=24, pady=(16, 6))
+
+        top_row = ctk.CTkFrame(self.header_frame, fg_color="transparent")
+        top_row.pack(fill="x")
 
         self.recipe_title_lbl = ctk.CTkLabel(
-            self.header_frame,
+            top_row,
             text=recipe["title"],
             font=ctk.CTkFont(size=18, weight="bold"),
             anchor="w"
         )
-        self.recipe_title_lbl.pack(anchor="w")
+        self.recipe_title_lbl.pack(side="left")
+
+        # Comutator Mod Normal / Asistat AI
+        self.mode_selector = ctk.CTkSegmentedButton(
+            top_row,
+            values=["Normal", "Asistat AI"],
+            height=32,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self.on_mode_change
+        )
+        self.mode_selector.set("Asistat AI" if self.ai_mode else "Normal")
+        self.mode_selector.pack(side="right")
+
+        # Panou AI pentru electrocasnice (afisat in modul AI)
+        self.ai_bar = ctk.CTkFrame(self, corner_radius=10, fg_color=("#ede7f6", "#2d203a"))
+        self.build_ai_bar()
+        if self.ai_mode:
+            self.ai_bar.pack(fill="x", padx=24, pady=(4, 8))
 
         self.step_counter_lbl = ctk.CTkLabel(
             self.header_frame,
@@ -684,7 +830,7 @@ class CookingModeModal(ctk.CTkToplevel):
 
         self.timer_info_lbl = ctk.CTkLabel(
             self.timer_card,
-            text="⏱️ Cronometru pas",
+            text="Cronometru pas",
             font=ctk.CTkFont(size=12, weight="bold"),
             text_color="gray70"
         )
@@ -733,7 +879,7 @@ class CookingModeModal(ctk.CTkToplevel):
 
         self.btn_reset_timer = ctk.CTkButton(
             self.timer_controls,
-            text="↺ Reset",
+            text="Reset",
             width=75,
             height=32,
             fg_color=("gray75", "gray30"),
@@ -856,8 +1002,8 @@ class CookingModeModal(ctk.CTkToplevel):
             self.remaining_seconds = max(0, total_sec)
             self.initial_seconds = self.remaining_seconds
             self.timer_info_lbl.configure(
-                text=f"⏱️ Timp setat manual: {self.format_time(self.remaining_seconds)}"
-                if self.remaining_seconds > 0 else "⏱️ Cronometru pas"
+                text=f"Timp setat manual: {self.format_time(self.remaining_seconds)}"
+                if self.remaining_seconds > 0 else "Cronometru pas"
             )
 
         self.set_timer_display(
@@ -876,6 +1022,129 @@ class CookingModeModal(ctk.CTkToplevel):
                 pass
             self.timer_job = None
 
+    def build_ai_bar(self):
+        for w in self.ai_bar.winfo_children():
+            w.destroy()
+
+        top = ctk.CTkFrame(self.ai_bar, fg_color="transparent")
+        top.pack(fill="x", padx=14, pady=(8, 4))
+
+        lbl = ctk.CTkLabel(
+            top,
+            text="Gătești cu:",
+            font=ctk.CTkFont(size=12, weight="bold")
+        )
+        lbl.pack(side="left", padx=(0, 8))
+
+        self.appliance_menu = ctk.CTkOptionMenu(
+            top,
+            values=self.appliances_list,
+            height=30,
+            font=ctk.CTkFont(size=12),
+            command=self.on_appliance_change
+        )
+        self.appliance_menu.set(self.selected_appliance)
+        self.appliance_menu.pack(side="left", padx=(0, 8))
+
+        is_owned = self.selected_appliance in self.user_appliances
+        user_model = self.user_appliance_models.get(self.selected_appliance, "")
+        owned_label = (
+            f"{user_model}" if (is_owned and user_model)
+            else ("Din chestionarul tău" if is_owned else "Selectat manual")
+        )
+        badge_owned = ctk.CTkLabel(
+            top,
+            text=owned_label,
+            corner_radius=6,
+            fg_color=("#c8e6c9", "#1e4620") if is_owned else ("#e0e0e0", "#374151"),
+            text_color=("#1b5e20", "#a9dfbf") if is_owned else ("#374151", "#d1d5db"),
+            font=ctk.CTkFont(size=11, weight="bold")
+        )
+        badge_owned.pack(side="left", padx=(0, 6))
+
+        if (
+            self.current_adaptation
+            and self.current_adaptation.get("target_appliance") == self.selected_appliance
+            and self.current_adaptation.get("user_model", "") == user_model
+        ):
+            adaptation = self.current_adaptation
+        else:
+            adaptation = adapt_recipe_for_appliance(self.recipe, self.selected_appliance)
+            if self.ai_mode and get_configured_api_key()[0]:
+                self._request_gemini_appliance_adaptation(self.selected_appliance, user_model)
+
+        badge_temp = ctk.CTkLabel(
+            top,
+            text=f" Temp: {adaptation['adapted_temperature']} ",
+            corner_radius=6,
+            fg_color=("#d1c4e9", "#4a148c"),
+            text_color=("#311b92", "#e1bee7"),
+            font=ctk.CTkFont(size=11, weight="bold")
+        )
+        badge_temp.pack(side="left", padx=4)
+
+        badge_time = ctk.CTkLabel(
+            top,
+            text=f" Timp: {adaptation['adapted_time']} min ",
+            corner_radius=6,
+            fg_color=("#c8e6c9", "#1b5e20"),
+            text_color=("#1b5e20", "#c8e6c9"),
+            font=ctk.CTkFont(size=11, weight="bold")
+        )
+        badge_time.pack(side="left", padx=4)
+
+        first_tip = adaptation["chef_tips"][0] if adaptation["chef_tips"] else ""
+        src_note = "Gemini AI" if adaptation.get("used_gemini") else "Estimare locală"
+        self.tip_lbl = ctk.CTkLabel(
+            self.ai_bar,
+            text=f"{src_note}: {first_tip}",
+            font=ctk.CTkFont(size=11),
+            text_color=("gray30", "gray75"),
+            wraplength=620,
+            justify="left",
+            anchor="w"
+        )
+        self.tip_lbl.pack(fill="x", padx=14, pady=(0, 8))
+
+    def _request_gemini_appliance_adaptation(self, target_appliance: str, user_model: str):
+        self._adapt_request_id += 1
+        req_id = self._adapt_request_id
+
+        def worker():
+            res = adapt_recipe_with_gemini(self.recipe, target_appliance, user_model=user_model)
+            self._adapt_queue.put((req_id, res))
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.after(80, self._poll_adaptation_queue)
+
+    def _poll_adaptation_queue(self):
+        if self._closed or not self.winfo_exists():
+            return
+        try:
+            req_id, res = self._adapt_queue.get_nowait()
+        except queue.Empty:
+            self.after(80, self._poll_adaptation_queue)
+            return
+        if req_id != self._adapt_request_id:
+            return
+        self.current_adaptation = res
+        self.build_ai_bar()
+        self.render_current_step()
+
+    def on_appliance_change(self, choice):
+        self.selected_appliance = choice
+        self.current_adaptation = None
+        self.build_ai_bar()
+        self.render_current_step()
+
+    def on_mode_change(self, choice):
+        self.ai_mode = (choice == "Asistat AI")
+        if self.ai_mode:
+            self.ai_bar.pack(fill="x", padx=24, pady=(4, 8), before=self.step_card)
+        else:
+            self.ai_bar.pack_forget()
+        self.render_current_step()
+
     def render_current_step(self):
         self.stop_timer_job()
         total = len(self.steps)
@@ -884,30 +1153,76 @@ class CookingModeModal(ctk.CTkToplevel):
 
         self.step_counter_lbl.configure(text=f"Pasul {current_num} din {total}")
         self.progress_bar.set(current_num / total)
-        self.step_text_lbl.configure(text=step_text)
 
         detected_sec = self.extract_duration_seconds(step_text)
-        self.initial_seconds = detected_sec
-        self.remaining_seconds = detected_sec
-        self.set_timer_display(
-            self.format_time(self.remaining_seconds),
-            color="#2ecc71" if detected_sec > 0 else "gray60"
-        )
-        self.btn_start_pause.configure(text="▶ Start Timer", fg_color="#27ae60", hover_color="#219653")
 
-        if detected_sec > 0:
-            self.timer_info_lbl.configure(
-                text=f"⏱️ Timp detectat automat: {self.format_time(detected_sec)} (poți edita direct cifrele)"
+        if self.ai_mode:
+            adapt = (
+                self.current_adaptation
+                if (self.current_adaptation and self.current_adaptation.get("target_appliance") == self.selected_appliance)
+                else adapt_recipe_for_appliance(self.recipe, self.selected_appliance)
             )
+            gemini_steps = adapt.get("adapted_steps") or []
+            matched_g_step = next(
+                (gs for gs in gemini_steps if gs.get("step_number") == current_num),
+                gemini_steps[self.current_step_idx] if self.current_step_idx < len(gemini_steps) else None,
+            )
+
+            if matched_g_step and matched_g_step.get("adapted_instruction"):
+                self.step_text_lbl.configure(text=matched_g_step["adapted_instruction"])
+                adapted_sec = int(matched_g_step.get("adapted_duration_sec") or 0)
+                thermal_step = bool(matched_g_step.get("is_thermal"))
+            else:
+                self.step_text_lbl.configure(text=step_text)
+                thermal_step = is_thermal_step(step_text)
+                time_factor = adapt["time_factor"]
+                adapted_sec = int(round(detected_sec * time_factor)) if (detected_sec > 0 and thermal_step) else detected_sec
+
+            self.initial_seconds = adapted_sec
+            self.remaining_seconds = adapted_sec
+            self.set_timer_display(
+                self.format_time(self.remaining_seconds),
+                color="#8e44ad" if adapted_sec > 0 else "gray60"
+            )
+            self.btn_start_pause.configure(text="▶ Start Timer", fg_color="#8e44ad", hover_color="#7d3c98")
+
+            if adapted_sec > 0 and not thermal_step:
+                self.timer_info_lbl.configure(
+                    text=f"Pas pregătire (timp neschimbat): {self.format_time(adapted_sec)}"
+                )
+            elif adapted_sec > 0:
+                model_lbl = self.user_appliance_models.get(self.selected_appliance, "")
+                app_tag = f"{self.selected_appliance} ({model_lbl})" if model_lbl else self.selected_appliance
+                self.timer_info_lbl.configure(
+                    text=f"Timp adaptat ({app_tag}): {self.format_time(adapted_sec)} (orig: {self.format_time(detected_sec)}) | Temp: {adapt['adapted_temperature']}"
+                )
+            else:
+                self.timer_info_lbl.configure(
+                    text=f"Temp recomandată: {adapt['adapted_temperature']} | Dă click pe cifre pentru durata manuală"
+                )
         else:
-            self.timer_info_lbl.configure(
-                text="⏱️ Dă click pe cifre pentru a scrie durata (ex: 15 sau 05:30)"
+            self.step_text_lbl.configure(text=step_text)
+            self.initial_seconds = detected_sec
+            self.remaining_seconds = detected_sec
+            self.set_timer_display(
+                self.format_time(self.remaining_seconds),
+                color="#2ecc71" if detected_sec > 0 else "gray60"
             )
+            self.btn_start_pause.configure(text="▶ Start Timer", fg_color="#27ae60", hover_color="#219653")
+
+            if detected_sec > 0:
+                self.timer_info_lbl.configure(
+                    text=f"Timp detectat automat: {self.format_time(detected_sec)} (poți edita direct cifrele)"
+                )
+            else:
+                self.timer_info_lbl.configure(
+                    text="Dă click pe cifre pentru a scrie durata (ex: 15 sau 05:30)"
+                )
 
         self.btn_prev.configure(state="normal" if self.current_step_idx > 0 else "disabled")
         if self.current_step_idx == total - 1:
             self.btn_next.configure(
-                text="✔ Finalizează rețeta",
+                text="Finalizează rețeta",
                 fg_color="#27ae60",
                 hover_color="#219653"
             )
@@ -939,7 +1254,7 @@ class CookingModeModal(ctk.CTkToplevel):
             if self.remaining_seconds <= 0:
                 return
             self.timer_running = True
-            self.btn_start_pause.configure(text="⏸ Pauză", fg_color="#e67e22", hover_color="#d35400")
+            self.btn_start_pause.configure(text="Pauză", fg_color="#e67e22", hover_color="#d35400")
             self.set_timer_display(self.format_time(self.remaining_seconds), color="#3B8ED0")
             self.tick_timer()
 
@@ -954,7 +1269,7 @@ class CookingModeModal(ctk.CTkToplevel):
         else:
             self.stop_timer_job()
             self.set_timer_display("00:00", color="#e74c3c")
-            self.timer_info_lbl.configure(text="🔔 Timpul pentru acest pas a expirat!")
+            self.timer_info_lbl.configure(text="Timpul pentru acest pas a expirat!")
             self.btn_start_pause.configure(text="▶ Start Timer", fg_color="#27ae60", hover_color="#219653")
             try:
                 self.bell()
@@ -983,6 +1298,7 @@ class CookingModeModal(ctk.CTkToplevel):
             self.on_close()
 
     def on_close(self):
+        self._closed = True
         self.stop_timer_job()
         self.destroy()
 class DashboardFrame(ctk.CTkFrame):
@@ -992,6 +1308,10 @@ class DashboardFrame(ctk.CTkFrame):
         self.user = user
         self.active_tab = "all"
         self.current_search_query = ""
+        self.filter_author_id = None
+        self.filter_author_name = ""
+        self.page_size = 25
+        self.current_page = 1
 
         self.sidebar = ctk.CTkFrame(self, width=220, corner_radius=0)
         self.sidebar.pack(side="left", fill="y")
@@ -1002,10 +1322,10 @@ class DashboardFrame(ctk.CTkFrame):
             text="Organizator de rețete",
             font=ctk.CTkFont(size=17, weight="bold")
         )
-        self.brand_label.pack(padx=20, pady=(20, 14), anchor="w")
+        self.brand_label.pack(padx=20, pady=(18, 12), anchor="w")
 
         self.account_card = ctk.CTkFrame(self.sidebar, corner_radius=8, fg_color=("#e6e6e6", "#2a2d32"))
-        self.account_card.pack(fill="x", padx=16, pady=(0, 16))
+        self.account_card.pack(fill="x", padx=16, pady=(0, 14))
 
         self.account_tag = ctk.CTkLabel(
             self.account_card,
@@ -1015,72 +1335,63 @@ class DashboardFrame(ctk.CTkFrame):
         )
         self.account_tag.pack(padx=12, pady=(8, 2), anchor="w")
 
+        display_name = self.user.get("display_name") or self.user["email"].split("@")[0]
+        username = self.user.get("username") or self.user["email"].split("@")[0]
         self.email_display = ctk.CTkLabel(
             self.account_card,
-            text=self.user["email"],
-            font=ctk.CTkFont(size=12),
+            text=f"{display_name}\n@{username}",
+            font=ctk.CTkFont(size=12, weight="bold"),
             wraplength=170,
             justify="left"
         )
-        self.email_display.pack(padx=12, pady=(0, 8), anchor="w")
+        self.email_display.pack(padx=12, pady=(0, 6), anchor="w")
+
+        self.btn_my_profile = ctk.CTkButton(
+            self.account_card,
+            text="Profilul Meu",
+            height=26,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            fg_color=("gray75", "gray32"),
+            hover_color=("gray65", "gray42"),
+            command=lambda: self.open_profile_modal(self.user["id"])
+        )
+        self.btn_my_profile.pack(fill="x", padx=10, pady=(0, 8))
 
         self.nav_buttons = {}
 
-        self.btn_all = ctk.CTkButton(
-            self.sidebar,
-            text="Toate Rețetele",
-            height=36,
-            anchor="w",
-            font=ctk.CTkFont(size=13, weight="bold"),
-            command=lambda: self.switch_tab("all")
-        )
-        self.btn_all.pack(fill="x", padx=16, pady=4)
-        self.nav_buttons["all"] = self.btn_all
-
-        self.btn_fav = ctk.CTkButton(
-            self.sidebar,
-            text="Favorite ⭐",
-            height=36,
-            anchor="w",
-            font=ctk.CTkFont(size=13, weight="bold"),
-            command=lambda: self.switch_tab("favorites")
-        )
-        self.btn_fav.pack(fill="x", padx=16, pady=4)
-        self.nav_buttons["favorites"] = self.btn_fav
-
-        self.btn_my = ctk.CTkButton(
-            self.sidebar,
-            text="Adăugate de mine ✍️",
-            height=36,
-            anchor="w",
-            font=ctk.CTkFont(size=13, weight="bold"),
-            command=lambda: self.switch_tab("my_recipes")
-        )
-        self.btn_my.pack(fill="x", padx=16, pady=4)
-        self.nav_buttons["my_recipes"] = self.btn_my
-
-        self.btn_ai = ctk.CTkButton(
-            self.sidebar,
-            text="AI Chef 🤖",
-            height=36,
-            anchor="w",
-            font=ctk.CTkFont(size=13, weight="bold"),
-            command=lambda: self.switch_tab("ai_chef")
-        )
-        self.btn_ai.pack(fill="x", padx=16, pady=4)
-        self.nav_buttons["ai_chef"] = self.btn_ai
+        nav_items = [
+            ("all", "Toate Rețetele"),
+            ("community", "Comunitate"),
+            ("favorites", "Favorite"),
+            ("my_recipes", "Rețetele Mele"),
+            ("my_drafts", "Drafturile Mele"),
+            ("meal_plan", "Plan de Mese"),
+            ("pantry_shopping", "Cămară & Listă"),
+            ("ai_chef", "AI Chef Studio"),
+        ]
+        for key, label in nav_items:
+            btn = ctk.CTkButton(
+                self.sidebar,
+                text=label,
+                height=34,
+                anchor="w",
+                font=ctk.CTkFont(size=13, weight="bold"),
+                command=lambda k=key: self.switch_tab(k)
+            )
+            btn.pack(fill="x", padx=16, pady=3)
+            self.nav_buttons[key] = btn
 
         self.btn_edit_profile = ctk.CTkButton(
             self.sidebar,
             text="Editează Chestionar",
-            height=36,
+            height=34,
             anchor="w",
             font=ctk.CTkFont(size=13),
             fg_color=("gray75", "gray30"),
             hover_color=("gray65", "gray40"),
             command=lambda: self.master.show_questionnaire(self.user)
         )
-        self.btn_edit_profile.pack(fill="x", padx=16, pady=4)
+        self.btn_edit_profile.pack(fill="x", padx=16, pady=(6, 4))
 
         self.logout_btn = ctk.CTkButton(
             self.sidebar,
@@ -1089,7 +1400,7 @@ class DashboardFrame(ctk.CTkFrame):
             fg_color="#c0392b",
             hover_color="#962d22",
             font=ctk.CTkFont(size=13, weight="bold"),
-            command=self.master.show_auth
+            command=self.handle_logout
         )
         self.logout_btn.pack(side="bottom", fill="x", padx=16, pady=20)
 
@@ -1097,7 +1408,7 @@ class DashboardFrame(ctk.CTkFrame):
         self.main_content.pack(side="right", fill="both", expand=True, padx=22, pady=18)
 
         self.tdee_banner = ctk.CTkFrame(self.main_content, corner_radius=10, fg_color=("#3B8ED0", "#1f6aa5"), height=46)
-        self.tdee_banner.pack(fill="x", pady=(0, 14))
+        self.tdee_banner.pack(fill="x", pady=(0, 12))
         self.tdee_banner.pack_propagate(False)
 
         self.tdee_label = ctk.CTkLabel(
@@ -1108,12 +1419,15 @@ class DashboardFrame(ctk.CTkFrame):
         )
         self.tdee_label.pack(expand=True)
 
-        self.search_frame = ctk.CTkFrame(self.main_content, fg_color="transparent")
-        self.search_frame.pack(fill="x", pady=(0, 12))
+        self.recipe_view_container = ctk.CTkFrame(self.main_content, fg_color="transparent")
+        self.recipe_view_container.pack(fill="both", expand=True)
+
+        self.search_frame = ctk.CTkFrame(self.recipe_view_container, fg_color="transparent")
+        self.search_frame.pack(fill="x", pady=(0, 8))
 
         self.search_entry = ctk.CTkEntry(
             self.search_frame,
-            placeholder_text="Caută după ingredient (ex: pui, usturoi, ouă)...",
+            placeholder_text="Caută după titlu, ingredient sau tag (ex: pui, rapid, usturoi)...",
             height=38,
             font=ctk.CTkFont(size=13)
         )
@@ -1154,74 +1468,157 @@ class DashboardFrame(ctk.CTkFrame):
         )
         self.btn_add_recipe.pack(side="right")
 
-        self.cards_scroll = ctk.CTkScrollableFrame(self.main_content, corner_radius=12)
+        # Multi-facet filter bar
+        self.filter_bar = ctk.CTkFrame(self.recipe_view_container, fg_color="transparent")
+        self.filter_bar.pack(fill="x", pady=(0, 8))
+
+        self.opt_filter_appliance = ctk.CTkOptionMenu(
+            self.filter_bar,
+            values=["Aparat: Toate", "Plită", "Cuptor", "Airfryer", "Multicooker", "Grill electric", "Fără gătire"],
+            width=145,
+            height=30,
+            font=ctk.CTkFont(size=11),
+            command=lambda _v: self._reset_page_and_load()
+        )
+        self.opt_filter_appliance.set("Aparat: Toate")
+        self.opt_filter_appliance.pack(side="left", padx=(0, 6))
+
+        self.opt_filter_tag = ctk.CTkOptionMenu(
+            self.filter_bar,
+            values=["Tag: Toate"],
+            width=130,
+            height=30,
+            font=ctk.CTkFont(size=11),
+            command=lambda _v: self._reset_page_and_load()
+        )
+        self.opt_filter_tag.set("Tag: Toate")
+        self.opt_filter_tag.pack(side="left", padx=(0, 6))
+
+        self.opt_filter_time = ctk.CTkOptionMenu(
+            self.filter_bar,
+            values=["Timp: Oricât", "≤ 15 min", "≤ 30 min", "≤ 60 min"],
+            width=120,
+            height=30,
+            font=ctk.CTkFont(size=11),
+            command=lambda _v: self._reset_page_and_load()
+        )
+        self.opt_filter_time.set("Timp: Oricât")
+        self.opt_filter_time.pack(side="left", padx=(0, 6))
+
+        self.opt_sort = ctk.CTkOptionMenu(
+            self.filter_bar,
+            values=[
+                "Sortare: Cele mai noi",
+                "Potrivire Profil",
+                "Potrivire Cămară",
+                "Top rating",
+                "Cele mai apreciate",
+                "Cele mai rapide",
+            ],
+            width=185,
+            height=30,
+            font=ctk.CTkFont(size=11),
+            command=lambda _v: self._reset_page_and_load()
+        )
+        self.opt_sort.set("Sortare: Cele mai noi")
+        self.opt_sort.pack(side="right")
+
+        self.safe_only_var = ctk.BooleanVar(value=False)
+        self.chk_safe_only = ctk.CTkCheckBox(
+            self.filter_bar,
+            text="Doar sigure",
+            variable=self.safe_only_var,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            checkbox_width=18,
+            checkbox_height=18,
+            command=self._reset_page_and_load,
+        )
+        self.chk_safe_only.pack(side="right", padx=(0, 8))
+
+        self.author_filter_pill = ctk.CTkButton(
+            self.filter_bar,
+            text="",
+            height=28,
+            fg_color="#8e44ad",
+            hover_color="#7d3c98",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=self.clear_author_filter
+        )
+
+        self.cards_scroll = ctk.CTkScrollableFrame(self.recipe_view_container, corner_radius=12)
         self.cards_scroll.pack(fill="both", expand=True)
 
+        self.pagination_bar = ctk.CTkFrame(self.recipe_view_container, corner_radius=8, height=40)
+        self.pagination_bar.pack(fill="x", pady=(8, 0))
+        self.pagination_bar.pack_propagate(False)
+
+        self.btn_prev_page = ctk.CTkButton(
+            self.pagination_bar,
+            text="◀ Înapoi",
+            width=100,
+            height=28,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=lambda: self.change_page(-1),
+        )
+        self.btn_prev_page.pack(side="left", padx=10, pady=6)
+
+        self.page_info_lbl = ctk.CTkLabel(
+            self.pagination_bar,
+            text="Pagina 1 / 1",
+            font=ctk.CTkFont(size=12, weight="bold"),
+        )
+        self.page_info_lbl.pack(side="left", expand=True)
+
+        self.btn_next_page = ctk.CTkButton(
+            self.pagination_bar,
+            text="Înainte ▶",
+            width=100,
+            height=28,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=lambda: self.change_page(1),
+        )
+        self.btn_next_page.pack(side="right", padx=10, pady=6)
+
+        self.ai_chat_frame = ctk.CTkFrame(self.main_content, fg_color="transparent")
+        self.ai_workspace = ChatRecipeWorkspace(
+            self.ai_chat_frame,
+            user=self.user,
+            get_preferences_fn=self.get_user_preferences,
+            on_open_api_key_modal=self.open_api_key_modal,
+            on_recipe_saved=self.on_ai_recipe_saved,
+            on_cook_draft=lambda r: self.open_cooking_mode(r, ai_mode=False),
+        )
+        self.ai_workspace.pack(fill="both", expand=True)
+
+        self.meal_plan_frame = MealPlannerView(
+            self.main_content,
+            user=self.user,
+            get_preferences_fn=self.get_user_preferences,
+            on_open_shopping=self.open_shopping_for_week,
+        )
+        self.pantry_shopping_frame = PantryAndShoppingView(
+            self.main_content,
+            user=self.user,
+            get_preferences_fn=self.get_user_preferences,
+            on_open_ai_session=self.open_specific_ai_session,
+            on_pantry_changed=self.load_recipes,
+        )
+
         self.update_tab_visuals()
+        self.refresh_filter_facets()
         self.load_recipes()
 
     def get_tdee_banner_text(self):
-        try:
-            prefs = json.loads(self.user.get("preferences_json", "{}"))
-            if not isinstance(prefs, dict):
-                prefs = {}
-        except Exception:
-            prefs = {}
-
-        gender = prefs.get("gender", "Masculin")
-
-        try:
-            weight = float(prefs.get("weight", 70))
-        except (ValueError, TypeError):
-            weight = 70.0
-
-        try:
-            height = float(prefs.get("height", 175))
-        except (ValueError, TypeError):
-            height = 175.0
-
-        try:
-            age = int(prefs.get("age", 25))
-        except (ValueError, TypeError):
-            age = 25
-
-        if gender == "Feminin":
-            bmr = 10 * weight + 6.25 * height - 5 * age - 161
-        else:
-            bmr = 10 * weight + 6.25 * height - 5 * age + 5
-
-        activity_text = str(prefs.get("activity_level", ""))
-        if "Sedentar" in activity_text:
-            activity_mult = 1.2
-        elif "Ușor" in activity_text:
-            activity_mult = 1.375
-        elif "Moderat" in activity_text:
-            activity_mult = 1.55
-        elif "Foarte" in activity_text:
-            activity_mult = 1.725
-        elif "Performanță" in activity_text or "Intens" in activity_text:
-            activity_mult = 1.9
-        else:
-            activity_mult = 1.55
-
-        tdee = bmr * activity_mult
-        goal_text = str(prefs.get("nutritional_goal", ""))
-        if "Slăbire" in goal_text or "Deficit" in goal_text:
-            tdee -= 400
-        elif "Masă musculară" in goal_text or "Surplus" in goal_text:
-            tdee += 350
-        elif "Energie" in goal_text:
-            tdee += 200
-
-        target_cals = max(1200, int(round(tdee)))
-        protein_g = max(45, int(round(weight * 2.0)))
-        fat_g = max(35, int(round(weight * 0.9)))
-        remaining_cals = max(0, target_cals - (protein_g * 4 + fat_g * 9))
-        carbs_g = max(40, int(round(remaining_cals / 4)))
-
-        if gender == "Croissant 🥐":
-            return f"Profil Metabolic: 80% Unt, 20% Fericire 🥐 | Target Zilnic: {target_cals} kcal | P: {protein_g}g | C: {carbs_g}g | F: {fat_g}g"
-        return f"Target Zilnic: {target_cals} kcal | P: {protein_g}g | C: {carbs_g}g | F: {fat_g}g"
+        t = calculate_tdee_targets(self.user.get("preferences_json", "{}"))
+        if t["gender"] == "Croissant":
+            return (
+                f"Profil Metabolic: 80% Unt, 20% Fericire | "
+                f"Target Zilnic: {t['target_cals']} kcal | P: {t['protein_g']}g | C: {t['carbs_g']}g | F: {t['fat_g']}g"
+            )
+        return (
+            f"Target Zilnic: {t['target_cals']} kcal | "
+            f"P: {t['protein_g']}g | C: {t['carbs_g']}g | F: {t['fat_g']}g"
+        )
 
     def update_tab_visuals(self):
         for tab_key, btn in self.nav_buttons.items():
@@ -1230,43 +1627,228 @@ class DashboardFrame(ctk.CTkFrame):
             else:
                 btn.configure(fg_color=("gray75", "gray25"))
 
+    def handle_logout(self):
+        clear_device_session(get_device_id())
+        self.master.show_auth()
+
     def switch_tab(self, tab_key):
         self.active_tab = tab_key
         self.update_tab_visuals()
+        for frame in (
+            self.recipe_view_container,
+            self.ai_chat_frame,
+            self.meal_plan_frame,
+            self.pantry_shopping_frame,
+        ):
+            frame.pack_forget()
+
+        if tab_key == "ai_chef":
+            self.ai_chat_frame.pack(fill="both", expand=True)
+            self.ai_workspace.refresh_sessions_and_load()
+        elif tab_key == "meal_plan":
+            self.meal_plan_frame.pack(fill="both", expand=True)
+            self.meal_plan_frame.refresh()
+        elif tab_key == "pantry_shopping":
+            self.pantry_shopping_frame.pack(fill="both", expand=True)
+            self.pantry_shopping_frame.refresh()
+        else:
+            self.recipe_view_container.pack(fill="both", expand=True)
+            self.current_page = 1
+            self.refresh_filter_facets()
+            self.load_recipes()
+
+    def open_shopping_for_week(self, week_start):
+        self.pantry_shopping_frame.set_week(week_start)
+        self.switch_tab("pantry_shopping")
+
+    def open_specific_ai_session(self, session_id):
+        self.switch_tab("ai_chef")
+        self.ai_workspace.refresh_sessions_and_load(select_session_id=session_id)
+
+    def open_schedule_modal(self, recipe):
+        ScheduleRecipeModal(
+            self,
+            self.user,
+            recipe,
+            on_scheduled=lambda: self.meal_plan_frame.refresh() if self.active_tab == "meal_plan" else None,
+        )
+
+    def _reset_page_and_load(self):
+        self.current_page = 1
+        self.load_recipes()
+
+    def change_page(self, delta: int):
+        self.current_page = max(1, self.current_page + delta)
         self.load_recipes()
 
     def handle_search(self):
         self.current_search_query = self.search_entry.get().strip()
+        self.current_page = 1
         self.load_recipes()
 
     def handle_reset_search(self):
         self.search_entry.delete(0, "end")
         self.current_search_query = ""
+        self.opt_filter_appliance.set("Aparat: Toate")
+        self.opt_filter_tag.set("Tag: Toate")
+        self.opt_filter_time.set("Timp: Oricât")
+        self.opt_sort.set("Sortare: Cele mai noi")
+        self.safe_only_var.set(False)
+        self.current_page = 1
+        self.clear_author_filter(reload=False)
         self.load_recipes()
 
+    def refresh_filter_facets(self):
+        facets = get_community_facets(self.user["id"])
+        tags = ["Tag: Toate"] + facets.get("tags", [])
+        current_tag = self.opt_filter_tag.get()
+        self.opt_filter_tag.configure(values=tags)
+        if current_tag not in tags:
+            self.opt_filter_tag.set("Tag: Toate")
+
+        apps = ["Aparat: Toate"] + facets.get("appliances", [])
+        current_app = self.opt_filter_appliance.get()
+        self.opt_filter_appliance.configure(values=apps)
+        if current_app not in apps:
+            self.opt_filter_appliance.set("Aparat: Toate")
+
+    def filter_by_author(self, author_id, author_name):
+        self.filter_author_id = author_id
+        self.filter_author_name = author_name
+        self.author_filter_pill.configure(text=f"Autor: {author_name} (X)")
+        self.author_filter_pill.pack(side="left", padx=(0, 6))
+        self.current_page = 1
+        if self.active_tab == "ai_chef":
+            self.switch_tab("community")
+        else:
+            self.load_recipes()
+
+    def clear_author_filter(self, reload=True):
+        self.filter_author_id = None
+        self.filter_author_name = ""
+        self.author_filter_pill.pack_forget()
+        if reload:
+            self.current_page = 1
+            self.load_recipes()
+
+    def on_ai_recipe_saved(self):
+        self.refresh_filter_facets()
+        self.load_recipes()
+
+    def open_profile_modal(self, target_user_id):
+        def on_updated(updated_user):
+            if updated_user and updated_user["id"] == self.user["id"]:
+                self.user = updated_user
+                self.master.current_user = updated_user
+                disp = updated_user.get("display_name") or updated_user["email"].split("@")[0]
+                uname = updated_user.get("username") or updated_user["email"].split("@")[0]
+                self.email_display.configure(text=f"{disp}\n@{uname}")
+                self.load_recipes()
+
+        ProfileModal(
+            self,
+            viewer_user=self.user,
+            target_user_id=target_user_id,
+            on_filter_by_author=self.filter_by_author,
+            on_profile_updated=on_updated,
+        )
+
+    def open_recipe_in_chat_remix(self, recipe_id):
+        self.switch_tab("ai_chef")
+        self.ai_workspace.start_remix_session(recipe_id)
+
     def load_recipes(self):
+        if self.active_tab in ("ai_chef", "meal_plan", "pantry_shopping"):
+            return
+
         for widget in self.cards_scroll.winfo_children():
             widget.destroy()
 
-        if self.active_tab == "ai_chef":
-            self.render_ai_chef_placeholder()
-            return
+        app_val = self.opt_filter_appliance.get()
+        appliance_filter = "" if app_val == "Aparat: Toate" else app_val
 
-        recipes = get_recipes(
+        tag_val = self.opt_filter_tag.get()
+        tag_filter = "" if tag_val == "Tag: Toate" else tag_val
+
+        time_val = self.opt_filter_time.get()
+        max_time = None
+        if "15" in time_val:
+            max_time = 15
+        elif "30" in time_val:
+            max_time = 30
+        elif "60" in time_val:
+            max_time = 60
+
+        sort_label = self.opt_sort.get()
+        sort_by = "newest"
+        if "rating" in sort_label.lower():
+            sort_by = "top_rated"
+        elif "apreciate" in sort_label.lower():
+            sort_by = "most_liked"
+        elif "rapide" in sort_label.lower():
+            sort_by = "fastest"
+
+        recipes = search_recipes(
             self.user["id"],
             ingredient_query=self.current_search_query,
-            filter_mode=self.active_tab
+            filter_mode=self.active_tab,
+            tag=tag_filter,
+            appliance=appliance_filter,
+            max_time=max_time,
+            author_id=self.filter_author_id,
+            sort_by=sort_by,
         )
 
-        if not recipes:
+        prefs = self.get_user_preferences()
+        pantry_items = list_pantry_items(self.user["id"])
+        needs_full_enrich = (
+            bool(self.safe_only_var.get())
+            or ("cămară" in sort_label.lower() and bool(pantry_items))
+            or ("profil" in sort_label.lower())
+        )
+
+        if needs_full_enrich:
+            enriched_recipes = []
+            for r in recipes:
+                r["_profile_match"] = score_recipe_for_profile(r, prefs)
+                r["_pantry_match"] = compute_pantry_match(r, pantry_items) if pantry_items else None
+                r["_macros"] = estimate_recipe_macros(r)
+                if self.safe_only_var.get() and not r["_profile_match"]["is_safe"]:
+                    continue
+                enriched_recipes.append(r)
+
+            if "cămară" in sort_label.lower() and pantry_items:
+                enriched_recipes.sort(key=lambda x: x["_pantry_match"]["match_pct"], reverse=True)
+            elif "profil" in sort_label.lower():
+                enriched_recipes.sort(key=lambda x: x["_profile_match"]["score"], reverse=True)
+
+            page_recipes, self.current_page, total_pages, total_count = paginate_items(
+                enriched_recipes, self.current_page, self.page_size
+            )
+        else:
+            page_recipes, self.current_page, total_pages, total_count = paginate_items(
+                recipes, self.current_page, self.page_size
+            )
+            for r in page_recipes:
+                r["_profile_match"] = score_recipe_for_profile(r, prefs)
+                r["_pantry_match"] = compute_pantry_match(r, pantry_items) if pantry_items else None
+                r["_macros"] = estimate_recipe_macros(r)
+
+        self.page_info_lbl.configure(text=f"Pagina {self.current_page} / {total_pages}  •  {total_count} rețete")
+        self.btn_prev_page.configure(state="normal" if self.current_page > 1 else "disabled")
+        self.btn_next_page.configure(state="normal" if self.current_page < total_pages else "disabled")
+
+        if total_count == 0:
             if self.current_search_query:
-                msg = f"Nicio rețetă găsită care să conțină ingredientul: '{self.current_search_query}'"
+                msg = f"Nicio rețetă găsită pentru: '{self.current_search_query}'"
             elif self.active_tab == "favorites":
-                msg = "Nu ai nicio rețetă favorită încă. Apasă pe '⭐ Adaugă favorit' pe orice rețetă!"
+                msg = "Nu ai nicio rețetă favorită încă. Apasă pe 'Adaugă favorit' pe orice rețetă!"
             elif self.active_tab == "my_recipes":
-                msg = "Nu ai adăugat încă nicio rețetă proprie. Apasă pe '+ Rețetă Nouă' pentru a crea una!"
+                msg = "Nu ai adăugat încă nicio rețetă proprie. Apasă pe '+ Rețetă Nouă' sau folosește AI Chef Studio!"
+            elif self.active_tab == "my_drafts":
+                msg = "Nu ai drafturi salvate. Generează unul în AI Chef Studio sau copiază o rețetă ca Draft!"
             else:
-                msg = "Nu există rețete disponibile momentan."
+                msg = "Nu există rețete care să corespundă filtrelor curente."
 
             empty_card = ctk.CTkFrame(self.cards_scroll, corner_radius=12, height=180)
             empty_card.pack(fill="x", padx=10, pady=20)
@@ -1279,29 +1861,96 @@ class DashboardFrame(ctk.CTkFrame):
             lbl.place(relx=0.5, rely=0.5, anchor="center")
             return
 
-        for recipe in recipes:
+        for recipe in page_recipes:
             self.render_recipe_card(recipe)
 
-    def render_ai_chef_placeholder(self):
-        card = ctk.CTkFrame(self.cards_scroll, corner_radius=12)
-        card.pack(fill="both", expand=True, padx=20, pady=30)
+        if hasattr(self.cards_scroll, "_parent_canvas"):
+            self.cards_scroll._parent_canvas.yview_moveto(0.0)
 
-        title = ctk.CTkLabel(
-            card,
-            text="Asistent Bucătar AI (Etapa 2) 🤖",
-            font=ctk.CTkFont(size=20, weight="bold")
-        )
-        title.pack(pady=(40, 10))
+    def get_user_preferences(self):
+        try:
+            prefs = json.loads(self.user.get("preferences_json", "{}"))
+            return prefs if isinstance(prefs, dict) else {}
+        except Exception:
+            return {}
+
+    def open_api_key_modal(self):
+        modal = ctk.CTkToplevel(self)
+        modal.title("Configurare Cheie API (Chef AI)")
+        modal.geometry("540x440")
+        modal.minsize(480, 400)
+        modal.transient(self.winfo_toplevel())
+        modal.grab_set()
+
+        content = ctk.CTkFrame(modal, corner_radius=12)
+        content.pack(fill="both", expand=True, padx=20, pady=20)
+
+        title = ctk.CTkLabel(content, text="Configurare Cheie API AI", font=ctk.CTkFont(size=18, weight="bold"))
+        title.pack(anchor="w", padx=16, pady=(16, 6))
 
         desc = ctk.CTkLabel(
-            card,
-            text="Modulul inteligent de generare a rețetelor bazat pe profilul tău metabolic,\n"
-                 "alergiile raportate și electrocasnicele pe care le deții va fi disponibil în Etapa 2!",
-            font=ctk.CTkFont(size=13),
+            content,
+            text="Pentru a analiza fotografii din frigider în timp real cu Google Gemini (recomandat și gratuit) "
+                 "sau OpenAI, introdu cheia ta API mai jos. Dacă nu ai cheie, aplicația folosește motorul offline inteligent.",
+            font=ctk.CTkFont(size=12),
             text_color="gray70",
-            justify="center"
+            wraplength=460,
+            justify="left"
         )
-        desc.pack(pady=(0, 40))
+        desc.pack(anchor="w", padx=16, pady=(0, 14))
+
+        lbl_prov = ctk.CTkLabel(content, text="Furnizor AI:", font=ctk.CTkFont(size=13, weight="bold"))
+        lbl_prov.pack(anchor="w", padx=16, pady=(0, 4))
+
+        seg_provider = ctk.CTkSegmentedButton(
+            content,
+            values=["Google Gemini (Gratuit)", "OpenAI"],
+            height=34,
+            font=ctk.CTkFont(size=12, weight="bold")
+        )
+        curr_key, curr_prov = get_configured_api_key()
+        seg_provider.set("Google Gemini (Gratuit)" if curr_prov != "openai" else "OpenAI")
+        seg_provider.pack(fill="x", padx=16, pady=(0, 14))
+
+        lbl_key = ctk.CTkLabel(content, text="Cheie API:", font=ctk.CTkFont(size=13, weight="bold"))
+        lbl_key.pack(anchor="w", padx=16, pady=(0, 4))
+
+        entry_key = ctk.CTkEntry(content, placeholder_text="Lipește cheia API aici...", height=38, show="*")
+        entry_key.pack(fill="x", padx=16, pady=(0, 6))
+        if curr_key:
+            entry_key.insert(0, curr_key)
+
+        status_lbl = ctk.CTkLabel(content, text="", font=ctk.CTkFont(size=12))
+        status_lbl.pack(anchor="w", padx=16, pady=(0, 10))
+
+        def save_action():
+            val = entry_key.get().strip()
+            prov = "gemini" if "Gemini" in seg_provider.get() else "openai"
+            save_api_credentials(prov, val)
+            status_lbl.configure(text="Cheia API a fost salvată cu succes!", text_color="#2ecc71")
+            self.after(1200, modal.destroy)
+
+        btn_save = ctk.CTkButton(
+            content,
+            text="Salvează Cheia",
+            height=38,
+            fg_color="#27ae60",
+            hover_color="#219653",
+            font=ctk.CTkFont(size=13, weight="bold"),
+            command=save_action
+        )
+        btn_save.pack(fill="x", padx=16, pady=(6, 8))
+
+        btn_close = ctk.CTkButton(
+            content,
+            text="Închide",
+            height=34,
+            fg_color=("gray75", "gray30"),
+            hover_color=("gray65", "gray40"),
+            font=ctk.CTkFont(size=12),
+            command=modal.destroy
+        )
+        btn_close.pack(fill="x", padx=16, pady=(0, 12))
 
     def render_recipe_card(self, recipe):
         card = ctk.CTkFrame(self.cards_scroll, corner_radius=12)
@@ -1327,25 +1976,31 @@ class DashboardFrame(ctk.CTkFrame):
             fg_color=("#d0e1fd", "#1f3a5f"),
             text_color=("#1a5276", "#aed6f1")
         )
-        appliance_tag.pack(side="left", padx=(12, 6))
+        appliance_tag.pack(side="left", padx=(10, 6))
 
-        is_public = recipe.get("is_public", True)
+        vis = recipe.get("visibility", "public" if recipe.get("is_public", True) else "private")
+        vis_styles = {
+            "public": ("  Publică  ", ("#d5f5e3", "#1e4620"), ("#1e8449", "#a9dfbf")),
+            "private": ("  Privată  ", ("#fadbd8", "#4a235a"), ("#78281f", "#d7bde2")),
+            "draft": ("  Draft  ", ("#fcf3cf", "#4d3e14"), ("#7d6608", "#f9e79f")),
+        }
+        v_text, v_fg, v_tc = vis_styles.get(vis, vis_styles["public"])
         visibility_tag = ctk.CTkLabel(
             top_row,
-            text="  🌐 Publică  " if is_public else "  🔒 Privată  ",
+            text=v_text,
             font=ctk.CTkFont(size=11, weight="bold"),
             corner_radius=6,
-            fg_color=("#d5f5e3", "#1e4620") if is_public else ("#fadbd8", "#4a235a"),
-            text_color=("#1e8449", "#a9dfbf") if is_public else ("#78281f", "#d7bde2")
+            fg_color=v_fg,
+            text_color=v_tc
         )
         visibility_tag.pack(side="left", padx=(0, 8))
 
         fav_active = recipe.get("is_favorite", False)
         fav_btn = ctk.CTkButton(
             top_row,
-            text="⭐ Favorit" if fav_active else "☆ Adaugă favorit",
-            width=130,
-            height=30,
+            text="Favorit (activ)" if fav_active else "Adaugă favorit",
+            width=115,
+            height=28,
             font=ctk.CTkFont(size=11, weight="bold"),
             fg_color="#f39c12" if fav_active else ("gray75", "gray30"),
             hover_color="#d68910" if fav_active else ("gray65", "gray40"),
@@ -1353,428 +2008,255 @@ class DashboardFrame(ctk.CTkFrame):
         )
         fav_btn.pack(side="right")
 
+        # Author & Remix row
+        author_row = ctk.CTkFrame(card, fg_color="transparent")
+        author_row.pack(fill="x", padx=16, pady=(0, 4))
+
+        author_id = recipe.get("created_by_user_id")
+        if author_id is not None:
+            ctk.CTkButton(
+                author_row,
+                text=f"{recipe.get('author_display_name', 'Chef')} (@{recipe.get('author_username', 'chef')})",
+                height=22,
+                fg_color="transparent",
+                hover_color=("gray82", "gray26"),
+                text_color="#3B8ED0",
+                font=ctk.CTkFont(size=11, weight="bold"),
+                command=lambda uid=author_id: self.open_profile_modal(uid)
+            ).pack(side="left", padx=(0, 8))
+        else:
+            ctk.CTkLabel(
+                author_row,
+                text="Colecția Clasică" if recipe.get("author_type") == "system_curated" else "Carte de Rețete",
+                font=ctk.CTkFont(size=11, weight="bold"),
+                text_color="#3B8ED0"
+            ).pack(side="left", padx=(0, 8))
+
+        if recipe.get("source_credit"):
+            ctk.CTkLabel(
+                author_row,
+                text=f"Inspirat din {recipe['source_credit']}",
+                font=ctk.CTkFont(size=10),
+                text_color=("gray58", "gray50"),
+            ).pack(side="right")
+
+        if recipe.get("forked_from_title"):
+            ctk.CTkLabel(
+                author_row,
+                text=f"Remix: {recipe['forked_from_title']}",
+                font=ctk.CTkFont(size=11),
+                text_color="#a9dfbf"
+            ).pack(side="left", padx=(0, 8))
+
+        prof_match = recipe.get("_profile_match")
+        if prof_match:
+            ctk.CTkLabel(
+                author_row,
+                text=prof_match["badge_text"],
+                font=ctk.CTkFont(size=11, weight="bold"),
+                text_color="#2ecc71" if prof_match["is_safe"] else "#e74c3c"
+            ).pack(side="left", padx=(0, 8))
+
+        pantry_match = recipe.get("_pantry_match")
+        if pantry_match:
+            ctk.CTkLabel(
+                author_row,
+                text=pantry_match["badge_text"],
+                font=ctk.CTkFont(size=11, weight="bold"),
+                text_color="#1abc9c" if pantry_match["match_pct"] >= 70 else "gray70"
+            ).pack(side="left")
+
         meta_row = ctk.CTkFrame(card, fg_color="transparent")
         meta_row.pack(fill="x", padx=16, pady=(2, 4))
 
-        prep_time = recipe.get("prep_time", 0)
+        total_time = recipe.get("total_time_min") or recipe.get("prep_time", 0)
         calories = recipe.get("calories", 0)
+        servings = recipe.get("servings", 2)
         stars_text = recipe.get("stars", "☆☆☆☆☆ (Fără recenzii)")
         rev_count = recipe.get("review_count", 0)
-        rev_label = f"{stars_text} • {rev_count} recenzii" if rev_count > 0 else "☆☆☆☆☆ (Fără recenzii)"
+        likes_cnt = recipe.get("likes_count", 0)
+        comm_cnt = recipe.get("comment_count", 0)
+        rev_label = f"{stars_text} • {rev_count}" if rev_count > 0 else "☆☆☆☆☆"
+        macros = recipe.get("_macros") or {"protein_g": 0, "carbs_g": 0, "fat_g": 0}
 
         meta_lbl = ctk.CTkLabel(
             meta_row,
-            text=f"⏱️ Timp: {prep_time} min   |   🔥 Calorii: {calories} kcal   |   {rev_label}",
-            font=ctk.CTkFont(size=12),
+            text=(
+                f"Timp: {total_time}m  |  {servings} porții  |  {calories} kcal "
+                f"(P:{macros['protein_g']}g C:{macros['carbs_g']}g F:{macros['fat_g']}g)  |  "
+                f"Aprecieri: {likes_cnt}  |  Comentarii: {comm_cnt}  |  {rev_label}"
+            ),
+            font=ctk.CTkFont(size=11),
             text_color="gray70"
         )
         meta_lbl.pack(anchor="w")
 
         ingr_row = ctk.CTkFrame(card, fg_color="transparent")
-        ingr_row.pack(fill="x", padx=16, pady=(2, 8))
+        ingr_row.pack(fill="x", padx=16, pady=(2, 6))
 
         ingr_lbl = ctk.CTkLabel(
             ingr_row,
-            text=f"🥗 Ingrediente: {recipe.get('ingredients', '')}",
+            text=f"Ingrediente: {recipe.get('ingredients', '')}",
             font=ctk.CTkFont(size=12),
-            wraplength=480,
+            wraplength=580,
             justify="left",
             anchor="w"
         )
         ingr_lbl.pack(anchor="w")
 
+        if recipe.get("tags"):
+            ctk.CTkLabel(
+                card,
+                text="Tag-uri: " + "  ".join(f"#{t}" for t in recipe["tags"]),
+                font=ctk.CTkFont(size=11),
+                text_color="#9b59b6"
+            ).pack(anchor="w", padx=16, pady=(0, 6))
+
         btn_row = ctk.CTkFrame(card, fg_color="transparent")
         btn_row.pack(fill="x", padx=16, pady=(0, 12))
 
-        view_btn = ctk.CTkButton(
+        ctk.CTkButton(
             btn_row,
             text="Vezi Rețeta",
-            width=110,
+            width=105,
             height=30,
             font=ctk.CTkFont(size=12, weight="bold"),
             command=lambda r=recipe: self.open_recipe_modal(r)
-        )
-        view_btn.pack(side="left", padx=(0, 8))
+        ).pack(side="left", padx=(0, 6))
 
-        cook_btn = ctk.CTkButton(
+        ctk.CTkButton(
             btn_row,
-            text="🍳 Începe Prepararea",
-            width=155,
+            text="Prepară",
+            width=90,
             height=30,
             fg_color="#27ae60",
             hover_color="#219653",
             font=ctk.CTkFont(size=12, weight="bold"),
             command=lambda r=recipe: self.open_cooking_mode(r)
-        )
-        cook_btn.pack(side="left")
+        ).pack(side="left", padx=(0, 6))
 
-        if not is_public and recipe.get("created_by_user_id") == self.user["id"]:
-            del_btn = ctk.CTkButton(
+        ctk.CTkButton(
+            btn_row,
+            text="Remix Chat",
+            width=95,
+            height=30,
+            fg_color="#8e44ad",
+            hover_color="#7d3c98",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=lambda rid=recipe["id"]: self.open_recipe_in_chat_remix(rid)
+        ).pack(side="left", padx=(0, 6))
+
+        ctk.CTkButton(
+            btn_row,
+            text="Planifică",
+            width=90,
+            height=30,
+            fg_color="#16a085",
+            hover_color="#138d75",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=lambda r=recipe: self.open_schedule_modal(r)
+        ).pack(side="left", padx=(0, 6))
+
+        if vis == "public":
+            liked = recipe.get("is_liked", False)
+            ctk.CTkButton(
                 btn_row,
-                text="🗑️ Șterge",
-                width=95,
+                text=f"Apreciază ({likes_cnt})" if not liked else f"Apreciat ({likes_cnt})",
+                width=105,
+                height=30,
+                fg_color="#c0392b" if liked else ("gray75", "gray30"),
+                font=ctk.CTkFont(size=11, weight="bold"),
+                command=lambda r=recipe: self.handle_toggle_like(r)
+            ).pack(side="left")
+
+        if recipe.get("created_by_user_id") == self.user["id"]:
+            ctk.CTkButton(
+                btn_row,
+                text="Șterge",
+                width=75,
                 height=30,
                 fg_color="#c0392b",
                 hover_color="#962d22",
-                font=ctk.CTkFont(size=12, weight="bold"),
+                font=ctk.CTkFont(size=11, weight="bold"),
                 command=lambda r=recipe: self.handle_delete_recipe(r)
-            )
-            del_btn.pack(side="right")
+            ).pack(side="right", padx=(6, 0))
+
+            ctk.CTkButton(
+                btn_row,
+                text="Editează",
+                width=90,
+                height=30,
+                fg_color="#2980b9",
+                font=ctk.CTkFont(size=11, weight="bold"),
+                command=lambda r=recipe: self.open_edit_recipe_modal(r)
+            ).pack(side="right")
 
     def handle_toggle_fav(self, recipe):
         new_state = toggle_favorite(self.user["id"], recipe["id"])
         recipe["is_favorite"] = new_state
         self.load_recipes()
 
+    def handle_toggle_like(self, recipe):
+        toggle_like(self.user["id"], recipe["id"])
+        self.load_recipes()
+
     def handle_delete_recipe(self, recipe):
         confirm = messagebox.askyesno(
             "Confirmare ștergere",
-            f"Sigur vrei să ștergi rețeta privată „{recipe['title']}”?\nAcțiunea este ireversibilă."
+            f"Sigur vrei să ștergi rețeta „{recipe['title']}”?\nAcțiunea este ireversibilă."
         )
         if not confirm:
             return
 
-        if delete_private_recipe(self.user["id"], recipe["id"]):
+        if delete_recipe(self.user["id"], recipe["id"], allow_public_owner_delete=True):
+            self.refresh_filter_facets()
             self.load_recipes()
         else:
             messagebox.showerror("Eroare", "Această rețetă nu poate fi ștearsă.")
 
     def open_recipe_modal(self, recipe):
-        modal = ctk.CTkToplevel(self)
-        modal.title(recipe["title"])
-        modal.geometry("580x680")
-        modal.minsize(500, 540)
-        modal.transient(self.winfo_toplevel())
-        modal.grab_set()
+        open_recipe_detail_modal(self, recipe, StarRatingFrame)
 
-        content = ctk.CTkScrollableFrame(modal, corner_radius=12)
-        content.pack(fill="both", expand=True, padx=20, pady=20)
-
-        title = ctk.CTkLabel(
-            content,
-            text=recipe["title"],
-            font=ctk.CTkFont(size=20, weight="bold"),
-            wraplength=500,
-            justify="left"
-        )
-        title.pack(anchor="w", pady=(4, 4))
-
-        stats_lbl = ctk.CTkLabel(
-            content,
-            text="",
-            font=ctk.CTkFont(size=14, weight="bold"),
-            text_color="#f1c40f",
-            anchor="w"
-        )
-        stats_lbl.pack(anchor="w", pady=(0, 6))
-
-        appliance = recipe.get("appliance") or "Plită"
-        prep_time = recipe.get("prep_time", 0)
-        calories = recipe.get("calories", 0)
-
-        meta = ctk.CTkLabel(
-            content,
-            text=f"⚡ Aparat: {appliance}   |   ⏱️ Timp: {prep_time} min   |   🔥 Calorii: {calories} kcal",
-            font=ctk.CTkFont(size=13, weight="bold"),
-            text_color="#3B8ED0",
-            anchor="w"
-        )
-        meta.pack(anchor="w", pady=(0, 14))
-
-        ingr_title = ctk.CTkLabel(
-            content,
-            text="Ingrediente necesare:",
-            font=ctk.CTkFont(size=14, weight="bold"),
-            anchor="w"
-        )
-        ingr_title.pack(anchor="w", pady=(0, 4))
-
-        raw_ingr = recipe.get("ingredients", "")
-        ingr_items = [i.strip() for i in raw_ingr.split(",") if i.strip()]
-        ingr_text = "\n".join([f"• {item}" for item in ingr_items])
-        ingr_lbl = ctk.CTkLabel(
-            content,
-            text=ingr_text,
-            font=ctk.CTkFont(size=13),
-            justify="left",
-            anchor="w"
-        )
-        ingr_lbl.pack(anchor="w", pady=(0, 16), padx=10)
-
-        instr_title = ctk.CTkLabel(
-            content,
-            text="Mod de preparare:",
-            font=ctk.CTkFont(size=14, weight="bold"),
-            anchor="w"
-        )
-        instr_title.pack(anchor="w", pady=(0, 4))
-
-        instructions_box = ctk.CTkTextbox(content, height=140, font=ctk.CTkFont(size=13), wrap="word")
-        instructions_box.insert("1.0", recipe.get("instructions", ""))
-        instructions_box.configure(state="disabled")
-        instructions_box.pack(fill="x", pady=(0, 14))
-
-        btn_start_cook = ctk.CTkButton(
-            content,
-            text="🍳 Începe Prepararea (Pas cu Pas + Timer)",
-            height=40,
-            fg_color="#27ae60",
-            hover_color="#219653",
-            font=ctk.CTkFont(size=14, weight="bold"),
-            command=lambda: [modal.destroy(), self.open_cooking_mode(recipe)]
-        )
-        btn_start_cook.pack(fill="x", pady=(0, 18))
-
-        # --- SECȚIUNE REVIEW-URI CU STELE ---
-        review_form_card = ctk.CTkFrame(content, corner_radius=10, fg_color=("#eaeaea", "#2b2d30"))
-        review_form_card.pack(fill="x", pady=(0, 16))
-
-        form_title = ctk.CTkLabel(
-            review_form_card,
-            text="Ai încercat rețeta? Lasă un review:",
-            font=ctk.CTkFont(size=14, weight="bold")
-        )
-        form_title.pack(anchor="w", padx=14, pady=(12, 4))
-
-        star_selector = StarRatingFrame(review_form_card, initial_rating=5)
-        star_selector.pack(anchor="w", padx=10, pady=(0, 8))
-
-        comment_box = ctk.CTkTextbox(review_form_card, height=70, font=ctk.CTkFont(size=12), wrap="word")
-        comment_box.pack(fill="x", padx=14, pady=(0, 8))
-
-        review_status_lbl = ctk.CTkLabel(review_form_card, text="", font=ctk.CTkFont(size=12))
-        review_status_lbl.pack(anchor="w", padx=14)
-
-        reviews_list_title = ctk.CTkLabel(
-            content,
-            text="Recenziile participanților:",
-            font=ctk.CTkFont(size=14, weight="bold"),
-            anchor="w"
-        )
-        reviews_list_title.pack(anchor="w", pady=(4, 8))
-
-        reviews_container = ctk.CTkFrame(content, fg_color="transparent")
-        reviews_container.pack(fill="x", pady=(0, 14))
-
-        def refresh_reviews():
-            stats = get_recipe_rating_stats(recipe["id"])
-            if stats["count"] > 0:
-                stats_lbl.configure(text=f"{stats['stars']}  ({stats['count']} recenzii)")
-            else:
-                stats_lbl.configure(text="☆☆☆☆☆  (Nicio recenzie încă)")
-
-            for w in reviews_container.winfo_children():
-                w.destroy()
-
-            reviews = get_recipe_reviews(recipe["id"])
-            if not reviews:
-                no_rev = ctk.CTkLabel(
-                    reviews_container,
-                    text="Nu există încă recenzii. Fii primul care evaluează această rețetă!",
-                    font=ctk.CTkFont(size=12),
-                    text_color="gray60"
-                )
-                no_rev.pack(anchor="w", pady=4)
-                return
-
-            for rev in reviews:
-                item_card = ctk.CTkFrame(reviews_container, corner_radius=8, fg_color=("#f2f2f2", "#26282b"))
-                item_card.pack(fill="x", pady=4)
-
-                top_rev = ctk.CTkFrame(item_card, fg_color="transparent")
-                top_rev.pack(fill="x", padx=12, pady=(8, 2))
-
-                author_lbl = ctk.CTkLabel(
-                    top_rev,
-                    text=rev["author"],
-                    font=ctk.CTkFont(size=12, weight="bold")
-                )
-                author_lbl.pack(side="left")
-
-                stars_lbl = ctk.CTkLabel(
-                    top_rev,
-                    text=rev["stars"],
-                    font=ctk.CTkFont(size=13, weight="bold"),
-                    text_color="#f1c40f"
-                )
-                stars_lbl.pack(side="right")
-
-                if rev["comment"]:
-                    comm_lbl = ctk.CTkLabel(
-                        item_card,
-                        text=rev["comment"],
-                        font=ctk.CTkFont(size=12),
-                        wraplength=460,
-                        justify="left",
-                        anchor="w"
-                    )
-                    comm_lbl.pack(anchor="w", padx=12, pady=(0, 8))
-
-        def submit_review_action():
-            rating_val = star_selector.get_rating()
-            comment_val = comment_box.get("1.0", "end").strip()
-            ok, msg = add_or_update_review(self.user["id"], recipe["id"], rating_val, comment_val)
-            if ok:
-                review_status_lbl.configure(text=msg, text_color="#2ecc71")
-                comment_box.delete("1.0", "end")
-                refresh_reviews()
-                self.load_recipes()
-            else:
-                review_status_lbl.configure(text=msg, text_color="#e74c3c")
-
-        btn_submit_review = ctk.CTkButton(
-            review_form_card,
-            text="Trimite Review",
-            height=34,
-            fg_color="#27ae60",
-            hover_color="#219653",
-            font=ctk.CTkFont(size=12, weight="bold"),
-            command=submit_review_action
-        )
-        btn_submit_review.pack(anchor="e", padx=14, pady=(4, 12))
-
-        refresh_reviews()
-
-        btn_close = ctk.CTkButton(
-            content,
-            text="Închide",
-            height=36,
-            font=ctk.CTkFont(size=13, weight="bold"),
-            command=modal.destroy
-        )
-        btn_close.pack(fill="x", pady=(4, 8))
-
-    def open_cooking_mode(self, recipe):
-        CookingModeModal(self, recipe)
+    def open_cooking_mode(self, recipe, ai_mode=False):
+        CookingModeModal(self, recipe, ai_mode=ai_mode)
 
     def open_add_recipe_modal(self):
-        modal = ctk.CTkToplevel(self)
-        modal.title("Adaugă Rețetă Nouă")
-        modal.geometry("540x560")
-        modal.minsize(480, 500)
-        modal.transient(self.winfo_toplevel())
-        modal.grab_set()
-
-        content = ctk.CTkScrollableFrame(modal, corner_radius=12)
-        content.pack(fill="both", expand=True, padx=20, pady=20)
-
-        header = ctk.CTkLabel(
-            content,
-            text="Creare Rețetă Personalizată",
-            font=ctk.CTkFont(size=18, weight="bold")
+        RecipeEditorModal(
+            self,
+            self.user,
+            existing_recipe=None,
+            on_saved=lambda: [self.refresh_filter_facets(), self.load_recipes()],
         )
-        header.pack(anchor="w", pady=(0, 14))
 
-        lbl_title = ctk.CTkLabel(content, text="Titlu rețetă *", font=ctk.CTkFont(size=13, weight="bold"))
-        lbl_title.pack(anchor="w", pady=(0, 2))
-        entry_title = ctk.CTkEntry(content, placeholder_text="ex: Paste cu ton și roșii cherry", height=38)
-        entry_title.pack(fill="x", pady=(0, 10))
-
-        lbl_ingr = ctk.CTkLabel(content, text="Ingrediente (separate prin virgulă) *", font=ctk.CTkFont(size=13, weight="bold"))
-        lbl_ingr.pack(anchor="w", pady=(0, 2))
-        entry_ingr = ctk.CTkEntry(content, placeholder_text="ex: paste, ton, rosii cherry, usturoi, patrunjel", height=38)
-        entry_ingr.pack(fill="x", pady=(0, 10))
-
-        row_meta = ctk.CTkFrame(content, fg_color="transparent")
-        row_meta.pack(fill="x", pady=(0, 10))
-        row_meta.grid_columnconfigure((0, 1), weight=1)
-
-        lbl_time = ctk.CTkLabel(row_meta, text="Timp gătire (min)", font=ctk.CTkFont(size=13, weight="bold"))
-        lbl_time.grid(row=0, column=0, padx=(0, 6), sticky="w")
-        entry_time = ctk.CTkEntry(row_meta, placeholder_text="ex: 15", height=38)
-        entry_time.grid(row=1, column=0, padx=(0, 6), sticky="ew")
-
-        lbl_cals = ctk.CTkLabel(row_meta, text="Calorii (per porție)", font=ctk.CTkFont(size=13, weight="bold"))
-        lbl_cals.grid(row=0, column=1, padx=(6, 0), sticky="w")
-        entry_cals = ctk.CTkEntry(row_meta, placeholder_text="ex: 420", height=38)
-        entry_cals.grid(row=1, column=1, padx=(6, 0), sticky="ew")
-
-        lbl_app = ctk.CTkLabel(content, text="Aparat principal folosit", font=ctk.CTkFont(size=13, weight="bold"))
-        lbl_app.pack(anchor="w", pady=(0, 2))
-        opt_app = ctk.CTkOptionMenu(
-            content,
-            values=["Plită", "Cuptor", "Airfryer", "Cuptor cu microunde", "Multicooker", "Grill electric", "Fără gătire"],
-            height=38,
-            font=ctk.CTkFont(size=13)
+    def open_edit_recipe_modal(self, recipe):
+        RecipeEditorModal(
+            self,
+            self.user,
+            existing_recipe=recipe,
+            on_saved=lambda: [self.refresh_filter_facets(), self.load_recipes()],
         )
-        opt_app.set("Plită")
-        opt_app.pack(fill="x", pady=(0, 10))
-
-        lbl_instr = ctk.CTkLabel(content, text="Instrucțiuni de preparare *", font=ctk.CTkFont(size=13, weight="bold"))
-        lbl_instr.pack(anchor="w", pady=(0, 2))
-        box_instr = ctk.CTkTextbox(content, height=120, font=ctk.CTkFont(size=13), wrap="word")
-        box_instr.pack(fill="x", pady=(0, 10))
-
-        lbl_visibility = ctk.CTkLabel(content, text="Vizibilitate rețetă", font=ctk.CTkFont(size=13, weight="bold"))
-        lbl_visibility.pack(anchor="w", pady=(0, 2))
-        seg_visibility = ctk.CTkSegmentedButton(
-            content,
-            values=["🔒 Privată (doar eu)", "🌐 Publică (toți utilizatorii)"],
-            height=36,
-            font=ctk.CTkFont(size=12, weight="bold")
-        )
-        seg_visibility.set("🔒 Privată (doar eu)")
-        seg_visibility.pack(fill="x", pady=(0, 10))
-        status_lbl = ctk.CTkLabel(content, text="", font=ctk.CTkFont(size=12), text_color="#e74c3c")
-        status_lbl.pack(pady=(0, 8))
-
-        def save_recipe_action():
-            title_val = entry_title.get().strip()
-            ingr_val = entry_ingr.get().strip()
-            instr_val = box_instr.get("1.0", "end").strip()
-            time_val = entry_time.get().strip()
-            cals_val = entry_cals.get().strip()
-            app_val = opt_app.get()
-            is_pub_val = 1 if "Publică" in seg_visibility.get() else 0
-            if not title_val or not ingr_val or not instr_val:
-                status_lbl.configure(text="Titlul, ingredientele și instrucțiunile sunt obligatorii.")
-                return
-
-            try:
-                time_num = int(time_val) if time_val else 0
-            except ValueError:
-                status_lbl.configure(text="Timpul trebuie să fie un număr întreg.")
-                return
-
-            try:
-                cals_num = int(cals_val) if cals_val else 0
-            except ValueError:
-                status_lbl.configure(text="Caloriile trebuie să fie un număr întreg.")
-                return
-
-            add_custom_recipe(
-                self.user["id"],
-                title_val,
-                ingr_val,
-                instr_val,
-                time_num,
-                cals_num,
-                app_val,
-                is_public = is_pub_val
-            )
-            modal.destroy()
-            self.load_recipes()
-
-        btn_save = ctk.CTkButton(
-            content,
-            text="Salvează Rețeta",
-            height=40,
-            font=ctk.CTkFont(size=14, weight="bold"),
-            fg_color="#27ae60",
-            hover_color="#219653",
-            command=save_recipe_action
-        )
-        btn_save.pack(fill="x", pady=(0, 8))
 
 class App(ctk.CTk):
     def __init__(self):
         super().__init__()
         self.title("Organizator de retete")
-        self.geometry("980x650")
-        self.minsize(920, 600)
+        self.geometry("1180x740")
+        self.minsize(1040, 640)
         self.current_user = None
         self.current_frame = None
-        self.show_auth()
+
+        # Populăm automat catalogul clasic (1.125 rețete) din recipes_jamila_seed.json la prima pornire
+        seed_jamila_catalog()
+
+        # Verificăm dacă există o sesiune salvată pentru acest laptop
+        remembered_user = get_user_by_device_session(get_device_id())
+        if remembered_user:
+            if remembered_user["onboarding_completed"] == 0:
+                self.show_questionnaire(remembered_user)
+            else:
+                self.show_dashboard(remembered_user)
+        else:
+            self.show_auth()
 
     def switch_frame(self, frame_class, *args, **kwargs):
         if self.current_frame is not None:

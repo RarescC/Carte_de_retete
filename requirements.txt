@@ -1,0 +1,7 @@
+customtkinter>=6.0.0
+bcrypt>=5.0.0
+email-validator>=2.3.0
+pillow>=13.0.0
+requests>=2.34.2
+beautifulsoup4>=4.15.0
+yt-dlp>=2026.1.1

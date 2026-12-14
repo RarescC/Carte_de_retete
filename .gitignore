@@ -8,3 +8,13 @@ __pycache__/
 .idea/inspectionProfiles/
 *.log
 *.db
+.env
+security/.env
+*.key
+scripts/ingest_jamila/cache/
+scripts/cache/
+scripts/
+tests/
+pytest.ini
+.idea/git_toolbox_prj.xml
+ai_studio_web/
